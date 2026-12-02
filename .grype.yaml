@@ -1,13 +1,6 @@
 scan-type: source
 disabled: false
 ignore:
-  - vulnerability: GHSA-52f5-9888-hmc6
-    package:
-      name: tmp
-      version: 0.0.33
-    reason: >-
-      Low vulnerability only used in tests. ioredis-mock@8.12.0 requires tmp@^0.0.33 via fengari@0.1.4. No patched
-      version available for tmp.
   - vulnerability: GHSA-c859-jr93-m5j4
     include-aliases: true
     reason: 'Unfixable npm transitive vulnerability: minimatch (moderate severity) as of 2026-12-01'
