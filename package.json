@@ -44,33 +44,33 @@
     "wait-4-docker": "./docker/wait-for-containers.sh"
   },
   "dependencies": {
-    "@mojaloop/central-services-logger": "12.0.0",
+    "@mojaloop/central-services-logger": "^12.0.1",
     "ajv": "8.20.0",
     "convict": "6.2.5",
     "fast-safe-stringify": "2.1.1",
     "ioredis": "5.11.1"
   },
   "devDependencies": {
-    "@commitlint/cli": "21.2.4",
-    "@commitlint/config-conventional": "21.2.4",
+    "@commitlint/cli": "21.3.0",
+    "@commitlint/config-conventional": "21.3.0",
     "@eslint/js": "^10.0.1",
     "@types/convict": "6.1.6",
     "@types/jest": "30.0.0",
-    "@types/node": "24.13.2",
-    "@typescript-eslint/eslint-plugin": "8.73.0",
-    "@typescript-eslint/parser": "8.73.0",
+    "@types/node": "26.6.11",
+    "@typescript-eslint/eslint-plugin": "8.75.0",
+    "@typescript-eslint/parser": "8.75.0",
     "dotenv": "18.0.10",
-    "eslint": "10.15.0",
-    "eslint-config-prettier": "10.1.8",
-    "globals": "^17.14.0",
+    "eslint": "10.16.0",
+    "eslint-config-prettier": "10.2.0",
+    "globals": "^17.15.0",
     "husky": "9.1.7",
     "ioredis-mock": "8.13.1",
     "jest": "30.5.2",
     "jest-junit": "17.0.0",
-    "lint-staged": "17.6.1",
+    "lint-staged": "17.7.0",
     "npm-audit-resolver": "3.0.0-RC.0",
     "npm-check-updates": "23.1.1",
-    "prettier": "3.10.1",
+    "prettier": "3.10.2",
     "replace": "1.2.2",
     "standard-version": "9.5.0",
     "ts-jest": "^29.4.15",
@@ -82,13 +82,14 @@
   },
   "overrides": {
     "glob@>=9": "14.0.6",
-    "minimatch@>=7": "11.0.9",
+    "minimatch@>=7": "11.0.12",
     "replace": {
       "minimatch": "3.1.5"
     },
     "typedoc": {
       "minimatch": "10.2.6"
-    }
+    },
+    "cross-spawn@7": "7.1.2"
   },
   "allowScripts": {
     "@parcel/watcher": false,
