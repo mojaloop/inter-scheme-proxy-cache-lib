@@ -25,7 +25,10 @@
  * Eugen Klymniuk <eugen.klymniuk@infitx.com>
  --------------
  **********/
+import { once } from 'node:events';
 import { env } from 'node:process';
+import { setTimeout as sleep } from 'node:timers/promises';
+import Redis, { Cluster } from 'ioredis';
 import { createProxyCache, IProxyCache, STORAGE_TYPES } from '#src/index';
 import { logger } from '#src/utils';
 
@@ -80,6 +83,10 @@ describe('RedisProxyCache Integration Tests -->', () => {
       await useCases.processExpiredAlsKeysUseCase(proxyCache);
     }, 8_000);
 
+    test('should process every expired ALS key over several batches, and stop between them', async () => {
+      await useCases.processExpiredAlsKeysInBatchesUseCase(proxyCache);
+    }, 8_000);
+
     test('should have shared db info for all connected instances', async () => {
       await useCases.shareDbInfoForAllConnectedInstances(proxyCache, anotherProxyCache);
     });
@@ -90,15 +97,120 @@ describe('RedisProxyCache Integration Tests -->', () => {
     });
   };
 
+  const runDisturbedRuns = (createCache: () => IProxyCache, redisClient: Redis | Cluster) => {
+    const amount = 300;
+    const batchSize = 10;
+    let proxyCache: IProxyCache;
+    let masters: Redis[];
+
+    beforeAll(async () => {
+      if (redisClient.status !== 'ready') await once(redisClient, 'ready');
+      masters = redisClient instanceof Cluster ? redisClient.nodes('master') : [redisClient];
+    });
+
+    afterAll(() => redisClient.quit());
+
+    const trackedCallback = (onStarted: (started: number) => unknown = () => {}) => {
+      const calls = { started: [] as string[], done: 0 };
+      const callback = async (key: string) => {
+        calls.started.push(key);
+        await onStarted(calls.started.length);
+        await sleep(20);
+        calls.done++;
+      };
+      return { calls, callback };
+    };
+
+    const settled = (run: Promise<unknown>) =>
+      run.then(
+        () => 'resolved',
+        () => 'rejected',
+      );
+
+    describe.each(['processExpiredAlsKeys', 'processExpiredProxyGetPartiesKeys'] as const)('%s', (method) => {
+      beforeEach(async () => {
+        await Promise.all(masters.map((master) => master.flushall()));
+        proxyCache = createCache();
+        await proxyCache.connect();
+        await Promise.all(
+          Array.from({ length: amount }, (_, i) => {
+            const alsReq = { sourceId: 'dfsp', type: 'MSISDN', partyId: `${i}` };
+            return method === 'processExpiredAlsKeys'
+              ? proxyCache.setSendToProxiesList(alsReq, ['proxy1'], 0.001)
+              : proxyCache.setProxyGetPartiesTimeout(alsReq, 'proxy1', 0.001);
+          }),
+        );
+        await sleep(10);
+      });
+
+      afterEach(async () => {
+        if (proxyCache.isConnected) await proxyCache.disconnect();
+      });
+
+      test('should call back once for every key, also when two runs overlap', async () => {
+        const { calls, callback } = trackedCallback();
+        await Promise.all([proxyCache[method](callback, batchSize), proxyCache[method](callback, batchSize)]);
+
+        expect(calls.done).toBe(amount);
+        expect(new Set(calls.started).size).toBe(amount);
+        const keysLeft = await Promise.all(masters.map((master) => master.dbsize()));
+        expect(Math.max(...keysLeft)).toBe(0);
+      });
+
+      test('should finish what it started before it rejects, when a node refuses writes', async () => {
+        const { calls, callback } = trackedCallback(async (started) => {
+          if (started === batchSize) await masters[0]!.config('SET', 'min-replicas-to-write', 9);
+        });
+        const outcome = await settled(proxyCache[method](callback, batchSize)).finally(() =>
+          masters[0]!.config('SET', 'min-replicas-to-write', 0),
+        );
+        const doneAtReject = calls.done;
+
+        expect(outcome).toBe('rejected');
+        expect(doneAtReject).toBe(calls.started.length);
+        await sleep(200);
+        expect(calls.started.length).toBe(doneAtReject);
+      });
+
+      test('should finish what it started before it rejects, when the client disconnects', async () => {
+        let disconnected: Promise<boolean> | undefined;
+        const { calls, callback } = trackedCallback((started) => {
+          if (started === batchSize) disconnected = proxyCache.disconnect();
+        });
+        const outcome = await settled(proxyCache[method](callback, batchSize));
+
+        expect(outcome).toBe('rejected');
+        expect(calls.done).toBe(calls.started.length);
+        expect(await disconnected).toBe(true);
+      });
+
+      test('should end at once when aborted while no node answers', async () => {
+        const pauseMs = 1_000;
+        await Promise.all(masters.map((master) => master.client('PAUSE', pauseMs)));
+        const start = Date.now();
+        const stopping = new AbortController();
+        const { calls, callback } = trackedCallback();
+        const run = proxyCache[method](callback, batchSize, { signal: stopping.signal });
+        await sleep(50);
+        stopping.abort();
+        await run;
+
+        expect(Date.now() - start).toBeLessThan(pauseMs / 2);
+        await sleep(pauseMs);
+        expect(calls.started).toEqual([]);
+      });
+    });
+  };
+
   describe('Use Cases Tests with redis cluster -->', () => {
-    const proxyCache = createProxyCache(STORAGE_TYPES.redisCluster, redisClusterProxyConfig);
-    const anotherProxyCache = createProxyCache(STORAGE_TYPES.redisCluster, redisClusterProxyConfig);
-    runUseCases(proxyCache, anotherProxyCache);
+    const createCache = () => createProxyCache(STORAGE_TYPES.redisCluster, redisClusterProxyConfig);
+    runUseCases(createCache(), createCache());
+    runDisturbedRuns(createCache, new Cluster(redisClusterProxyConfig.cluster));
   });
 
   describe('Use Cases Tests with standalone redis -->', () => {
-    const proxyCache = createProxyCache(STORAGE_TYPES.redis, redisProxyConfig);
-    const anotherProxyCache = createProxyCache(STORAGE_TYPES.redis, redisProxyConfig);
-    runUseCases(proxyCache, anotherProxyCache);
+    const createCache = () => createProxyCache(STORAGE_TYPES.redis, redisProxyConfig);
+    runUseCases(createCache(), createCache());
+    runDisturbedRuns(createCache, new Redis(port));
   });
 });

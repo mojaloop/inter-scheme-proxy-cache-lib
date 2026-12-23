@@ -1,4 +1,5 @@
-import Redis, { Cluster } from 'ioredis';
+import { addAbortSignal } from 'node:stream';
+import Redis, { Cluster, ClusterOptions } from 'ioredis';
 
 import * as validation from '../../validation';
 import config from '../../config';
@@ -12,28 +13,32 @@ import {
   AlsRequestDetails,
   ILogger,
   ProcessExpiryKeyCallback,
+  ProcessKeysOptions,
   ProcessNodeStreamSingleKeyCallback,
 } from '../../types';
 import { REDIS_KEYS_PREFIXES, REDIS_SUCCESS, REDIS_IS_CONNECTED_STATUSES } from './constants';
 
-const PROCESS_NODE_STREAM_TIMEOUT_MS = 2 * 60 * 1000; // todo: make configurable
-
 type RedisClient = Redis | Cluster;
 type RedisConfig = RedisProxyCacheConfig | RedisClusterProxyCacheConfig;
-type ProcessNodeOptions = {
-  pattern: string;
-  batchSize: number;
-  callbackFn: ProcessExpiryKeyCallback;
-  resolve: (...args: any[]) => void;
-  reject: (reason?: Error) => void;
-};
-
-type NodeStreamOptions = {
+type ScanOptions = ProcessKeysOptions & {
   pattern: string;
   batchSize: number;
 };
 
 const isClusterConfig = (config: RedisConfig, isCluster: boolean): config is RedisClusterProxyCacheConfig => isCluster;
+
+const ABORTED_BY_SIGNAL = 'ABORT_ERR';
+
+const allDone = async <T>(jobs: Promise<T>[]): Promise<T[]> => {
+  const results = await Promise.allSettled(jobs);
+  const errors = results
+    .flatMap((result) => (result.status === 'rejected' ? [result.reason] : []))
+    .flatMap((error) => (error instanceof AggregateError ? error.errors : [error]));
+  if (errors.length > 1) {
+    throw new AggregateError(errors, [...new Set(errors.map((error) => error?.message))].join('; '));
+  }
+  return Promise.all(jobs);
+};
 
 export class RedisProxyCache implements IProxyCache {
   private readonly redisClient: RedisClient;
@@ -162,33 +167,27 @@ export class RedisProxyCache implements IProxyCache {
     return isMember === 1;
   }
 
-  // todo: refactor to use processAllNodesStream
-  async processExpiredAlsKeys(callbackFn: ProcessExpiryKeyCallback, batchSize: number): Promise<unknown> {
+  async processExpiredAlsKeys(
+    callbackFn: ProcessExpiryKeyCallback,
+    batchSize: number,
+    { signal }: ProcessKeysOptions = {},
+  ): Promise<unknown> {
     const pattern = RedisProxyCache.formatAlsCacheExpiryKey({ sourceId: '*', type: '*', partyId: '*' });
 
-    return Promise.all(
-      this.redisNodes.map(async (node) => {
-        return new Promise((resolve, reject) => {
-          this.processNode(node, { pattern, batchSize, callbackFn, resolve, reject });
-        });
-      }),
-    );
+    return this.processKeys({ pattern, batchSize, signal }, (key) => this.processExpiryKey(key, callbackFn));
   }
 
-  // prettier-ignore
-  async processExpiredProxyGetPartiesKeys(customFn: ProcessNodeStreamSingleKeyCallback, batchSize: number): Promise<unknown> {
+  async processExpiredProxyGetPartiesKeys(
+    customFn: ProcessNodeStreamSingleKeyCallback,
+    batchSize: number,
+    { signal }: ProcessKeysOptions = {},
+  ): Promise<unknown> {
     const pattern = RedisProxyCache.formatProxyGetPartiesExpiryKey({ sourceId: '*', type: '*', partyId: '*' }, '*');
 
-    return this.processAllNodesStream({ pattern, batchSize }, async (key: string) => {
-      const result = await Promise.all([
-        customFn(key.replace(':expiresAt', '')).catch((err) => {
-          this.log.warn(`error processing expired proxyGetParties key ${key} - `, err);
-          return err; // or is it better to throw here?
-        }),
-        this.redisClient.del(key),
-      ]);
-      this.log.verbose('processExpiredProxyGetPartiesKeys is done', { result });
-      return result;
+    return this.processKeys({ pattern, batchSize, signal }, async (key) => {
+      if (!(await this.isExpired(key)) || !(await this.claimExpired(key))) return;
+      await this.reportExpired(key, customFn);
+      this.log.verbose('processExpiredProxyGetPartiesKeys is done', { key });
     });
   }
 
@@ -207,7 +206,6 @@ export class RedisProxyCache implements IProxyCache {
   async disconnect(): Promise<boolean> {
     const response = await this.redisClient.quit();
     const isDisconnected = response === REDIS_SUCCESS;
-    this.redisClient.removeAllListeners();
     this.log.info('proxyCache is disconnected', { isDisconnected, response });
     return isDisconnected;
   }
@@ -234,11 +232,19 @@ export class RedisProxyCache implements IProxyCache {
     this.proxyConfig.lazyConnect ??= true;
     // prettier-ignore
     const redisClient = isClusterConfig(this.proxyConfig, this.isCluster)
-      ? new Cluster(this.proxyConfig.cluster, this.proxyConfig)
+      ? this.createClusterClient(this.proxyConfig)
       : new Redis(this.proxyConfig);
 
     this.addEventListeners(redisClient);
     return redisClient;
+  }
+
+  private createClusterClient({ cluster, ...options }: RedisClusterProxyCacheConfig & ClusterOptions) {
+    const { username, password, commandTimeout, redisOptions } = options;
+    return new Cluster(cluster, {
+      ...options,
+      redisOptions: { username, password, commandTimeout, ...redisOptions },
+    });
   }
 
   private addEventListeners(redisClient: RedisClient) {
@@ -282,121 +288,58 @@ export class RedisProxyCache implements IProxyCache {
     }
   }
 
-  /** @deprecated Use processAllNodesStream */
-  private async processNode(node: Redis, options: ProcessNodeOptions): Promise<void> {
-    const { pattern: match, batchSize: count, callbackFn, resolve, reject } = options;
-    const stream = node.scanStream({ match, count });
-
-    stream.on('data', async (keys) => {
-      stream.pause();
-      try {
-        await Promise.all(keys.map((key: string) => this.processExpiryKey(key, callbackFn)));
-      } catch (err: unknown) {
-        stream.destroy(err as Error);
-        reject(err as Error);
-      }
-      stream.resume();
-    });
-    stream.on('end', resolve);
+  private async processKeys(options: ScanOptions, processKey: ProcessNodeStreamSingleKeyCallback): Promise<void[]> {
+    return allDone(this.redisNodes.map((node) => this.processNodeKeys(node, options, processKey)));
   }
 
-  private async processAllNodesStream(options: NodeStreamOptions, callbackFn: ProcessNodeStreamSingleKeyCallback) {
-    const result = await Promise.all(
-      this.redisNodes.map((node) => this.processSingleNodeStream(node, options, callbackFn)),
-    );
-    this.log.info('processAllNodesStream is done', { result });
-    return result;
-  }
-
-  private async processSingleNodeStream(
+  private async processNodeKeys(
     node: Redis,
-    options: NodeStreamOptions,
-    processKeyFn: ProcessNodeStreamSingleKeyCallback,
-  ): Promise<unknown> {
-    const { pattern: match, batchSize: count } = options;
-
-    return new Promise((resolve, reject) => {
-      const stream = node.scanStream({ match, count });
-      let result: unknown;
-
-      let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-        const err = new Error(`Timeout during processNodeStream [${PROCESS_NODE_STREAM_TIMEOUT_MS} ms]`);
-        stream.destroy(err);
-        reject(err);
-      }, PROCESS_NODE_STREAM_TIMEOUT_MS);
-      const clearTimer = () => {
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
-      };
-
-      stream.on('data', async (keys) => {
-        stream.pause();
-        try {
-          result = await Promise.all(keys.map(processKeyFn));
-        } catch (err: unknown) {
-          this.log.warn('error in processNodeStream data: ', err);
-          clearTimer();
-          stream.destroy(err as Error);
-          reject(err);
-        }
-        stream.resume();
-      });
-      stream.on('end', () => {
-        this.log.info('processNodeStream is done', { result });
-        clearTimer();
-        resolve(result);
-      });
-      stream.on('error', (err) => {
-        this.log.warn('processNodeStream stream error: ', err);
-        clearTimer();
-        reject(err);
-      });
-    });
+    { pattern: match, batchSize: count, signal }: ScanOptions,
+    processKey: ProcessNodeStreamSingleKeyCallback,
+  ): Promise<void> {
+    if (signal?.aborted) return;
+    const scan = node.scanStream({ match, count });
+    if (signal) addAbortSignal(signal, scan);
+    try {
+      for await (const keys of scan) await allDone(keys.map(processKey));
+    } catch (error: unknown) {
+      if ((error as { code?: string } | null)?.code !== ABORTED_BY_SIGNAL) throw error;
+    }
   }
 
-  // todo: add tests for successKey case
-  private async processExpiryKey(expiryKey: string, callbackFn: ProcessExpiryKeyCallback): Promise<unknown> {
-    const expiresAt = await this.redisClient.get(expiryKey);
-    if (Number(expiresAt) >= Date.now()) return;
+  private async processExpiryKey(expiryKey: string, callbackFn: ProcessExpiryKeyCallback): Promise<void> {
+    if (!(await this.isExpired(expiryKey))) return;
 
     const actualKey = expiryKey.replace(':expiresAt', '');
-    // prettier-ignore
-    const deleteKeys = this.isCluster
-      ? () => Promise.all([this.redisClient.del(actualKey), this.redisClient.del(expiryKey)])
-      : () => this.executePipeline([['del', actualKey], ['del', expiryKey]]);
-
-    const alsReq = RedisProxyCache.extractAlsRequestDetails(expiryKey);
-    const successKey = RedisProxyCache.formatAlsCacheSuccessKey(alsReq);
+    const successKey = `${actualKey}:success`;
     const proxyId = await this.redisClient.get(successKey);
+    // Before the claim, so that the next run finds the request again if this fails
+    await this.redisClient.del(actualKey);
+    if (!(await this.claimExpired(expiryKey))) return;
 
-    const jobs = [
-      deleteKeys().catch((err) => {
-        this.log.error(`processExpiryKey key deletion error ${expiryKey}: `, err);
-        return err;
-      }),
-    ];
-
-    if (!proxyId) {
-      // no success callback
-      jobs.push(
-        callbackFn(actualKey).catch((err) => {
-          this.log.warn(`processExpiryKey callbackFn error ${expiryKey}: `, err);
-          return err;
-        }),
-      );
+    if (proxyId) {
+      this.log.info('expired ALS request has success callback', { expiryKey, proxyId });
+      await this.redisClient.del(successKey);
     } else {
-      this.log.info('expired ALS request has success callback', { alsReq, expiryKey, proxyId });
-      jobs.push(
-        this.redisClient.del(successKey).catch((err) => {
-          this.log.warn(`processExpiryKey delete successKey error: `, err);
-          return err;
-        }),
-      );
+      await this.reportExpired(expiryKey, callbackFn);
     }
+  }
 
-    return Promise.all(jobs);
+  private async isExpired(expiryKey: string): Promise<boolean> {
+    const expiresAt = await this.redisClient.get(expiryKey);
+    return expiresAt !== null && Number(expiresAt) < Date.now();
+  }
+
+  private async claimExpired(expiryKey: string): Promise<boolean> {
+    return (await this.redisClient.del(expiryKey)) === 1;
+  }
+
+  private async reportExpired(expiryKey: string, callbackFn: ProcessNodeStreamSingleKeyCallback): Promise<void> {
+    try {
+      await callbackFn(expiryKey.replace(':expiresAt', ''));
+    } catch (error: unknown) {
+      this.log.warn(`error in the callback for expired key ${expiryKey}: `, error);
+    }
   }
 
   private async storeSuccessAlsResponse(alsReq: AlsRequestDetails, proxyId: string): Promise<boolean> {
@@ -425,9 +368,10 @@ export class RedisProxyCache implements IProxyCache {
     let hadSuccess = false;
 
     if (isLast) {
-      const [delKeyCount, delExpiryCount, delSuccessCount] = await Promise.all([
+      // First, a run over the expired keys skips a request without its expiry key
+      const delExpiryCount = await this.redisClient.del(RedisProxyCache.formatAlsCacheExpiryKey(alsReq));
+      const [delKeyCount, delSuccessCount] = await Promise.all([
         this.redisClient.del(key),
-        this.redisClient.del(RedisProxyCache.formatAlsCacheExpiryKey(alsReq)),
         this.redisClient.del(RedisProxyCache.formatAlsCacheSuccessKey(alsReq)),
       ]);
       this.log.verbose('received last callback, keys were deleted', { delKeyCount, delExpiryCount, delSuccessCount });
@@ -468,18 +412,5 @@ export class RedisProxyCache implements IProxyCache {
   static formatDfspCacheKey(dfspId: string): string {
     validation.validateDfspId(dfspId);
     return `${REDIS_KEYS_PREFIXES.dfsp}:${dfspId}`;
-  }
-
-  static extractAlsRequestDetails(key: string): AlsRequestDetails {
-    const [prefix, sourceId, type, partyId] = key.split(':');
-
-    if (!prefix || !(prefix in REDIS_KEYS_PREFIXES)) {
-      throw new Error(`Invalid key prefix: ${prefix}`);
-    }
-    if (!sourceId || !type || !partyId) {
-      throw new Error(`No required ALS request details extracted from cache key ${key}!`);
-    }
-
-    return { sourceId, type, partyId };
   }
 }

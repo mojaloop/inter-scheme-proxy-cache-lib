@@ -29,6 +29,7 @@
 import { IoRedisMock } from '../../mocks';
 jest.mock('ioredis', () => IoRedisMock);
 
+import { Readable } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createProxyCache, IProxyCache, STORAGE_TYPES } from '../../../../src/index';
 import { RedisProxyCache } from '#src/lib/storages';
@@ -245,6 +246,240 @@ describe('RedisProxyCache Tests -->', () => {
 
       await redisClient.flushall();
     }, 100000000);
+  });
+
+  describe('runs over several batches -->', () => {
+    const batchSize = 5;
+    const setAlsKeys = (amount: number) =>
+      Promise.all(
+        Array.from({ length: amount }, (_, i) =>
+          proxyCache.setSendToProxiesList({ sourceId: 'dfsp', type: 'MSISDN', partyId: `${i}` }, ['proxy1'], 0.001),
+        ),
+      );
+    // The mocked SCAN misses keys when others are deleted meanwhile, Redis does not
+    const scanInBatches = (() =>
+      Readable.from(
+        (async function* () {
+          const keys = await redisClient.keys('*:expiresAt');
+          while (keys.length) yield keys.splice(0, batchSize);
+        })(),
+      )) as never;
+    const setGetPartiesKeys = (amount: number) =>
+      Promise.all(
+        Array.from({ length: amount }, (_, i) =>
+          proxyCache.setProxyGetPartiesTimeout({ sourceId: 'dfsp', type: 'MSISDN', partyId: `${i}` }, 'proxy1', 0.001),
+        ),
+      );
+
+    describe.each([
+      ['processExpiredAlsKeys', setAlsKeys],
+      ['processExpiredProxyGetPartiesKeys', setGetPartiesKeys],
+    ] as const)('%s', (method, setKeys) => {
+      beforeEach(async () => {
+        await redisClient.flushall();
+        await setKeys(12);
+        await sleep(10);
+        for (const cache of [proxyCache, anotherProxyCache]) {
+          // @ts-expect-error TS2341: Property redisClient is private
+          jest.spyOn(cache.redisClient, 'scanStream').mockImplementation(scanInBatches);
+        }
+      });
+
+      afterEach(() => jest.restoreAllMocks());
+
+      test('should finish every callback before it resolves', async () => {
+        let done = 0;
+        const callback = jest.fn(async () => {
+          await sleep(20);
+          done++;
+        });
+        await proxyCache[method](callback, batchSize);
+
+        expect(done).toBe(12);
+        expect(new Set(callback.mock.calls.flat()).size).toBe(12);
+        await sleep(50);
+        expect(callback).toHaveBeenCalledTimes(12);
+      });
+
+      test('should finish the other keys and nodes before it rejects with every error', async () => {
+        const failures = [new Error('READONLY'), new Error('READONLY'), new Error('Connection is closed')];
+        // @ts-expect-error TS2341: Property redisClient is private
+        const client = proxyCache.redisClient as unknown as InstanceType<typeof IoRedisMock>;
+        const scanOf = (keys: string[][]) => Readable.from(keys);
+        const keys = await redisClient.keys('*:expiresAt');
+        const nodes = jest
+          .spyOn(RedisProxyCache.prototype as unknown as { redisNodes: unknown }, 'redisNodes', 'get')
+          .mockReturnValue([
+            { scanStream: () => scanOf([keys.slice(0, 5), keys.slice(5, 6)]) },
+            { scanStream: () => scanOf([keys.slice(6, 9), keys.slice(9, 12)]) },
+          ]);
+        const originalDel = client.del.bind(client);
+        const del = jest.spyOn(client, 'del').mockImplementation(((key: string) => {
+          if (key === keys[0]) return Promise.reject(failures[0]);
+          if (key === keys[1]) return Promise.reject(failures[1]);
+          if (key === keys[10]) return Promise.reject(failures[2]);
+          return originalDel(key);
+        }) as never);
+        let done = 0;
+        const callback = jest.fn(async () => {
+          await sleep(20);
+          done++;
+        });
+
+        const error = await proxyCache[method](callback, batchSize).then(
+          () => null,
+          (err: unknown) => err,
+        );
+        const doneAtReject = done;
+        nodes.mockRestore();
+        del.mockRestore();
+
+        expect(error).toBeInstanceOf(AggregateError);
+        expect((error as AggregateError).errors).toEqual(failures);
+        expect((error as AggregateError).message).toBe('READONLY; Connection is closed');
+        expect(doneAtReject).toBe(3 + 3 + 2);
+        await sleep(50);
+        expect(done).toBe(doneAtReject);
+      });
+
+      test('should go on when a callback throws', async () => {
+        const callback = jest.fn(() => {
+          throw new Error('thrown, not rejected');
+        });
+        await proxyCache[method](callback, batchSize);
+        expect(callback).toHaveBeenCalledTimes(12);
+      });
+
+      test('should call back once per key when two runs overlap', async () => {
+        const callback = jest.fn(async () => sleep(5));
+        await Promise.all([proxyCache[method](callback, batchSize), anotherProxyCache[method](callback, batchSize)]);
+        expect(callback).toHaveBeenCalledTimes(12);
+      });
+
+      test('should leave a key alone whose time has not come', async () => {
+        const [key] = await redisClient.keys('*:expiresAt');
+        await redisClient.set(key!, Date.now() + 60_000);
+        const callback = jest.fn(async () => {});
+        await proxyCache[method](callback, batchSize);
+        expect(callback).toHaveBeenCalledTimes(11);
+        expect(await redisClient.keys('*:expiresAt')).toEqual([key]);
+      });
+
+      test('should end at once when aborted while the scan is not answered', async () => {
+        const silentScan = () => new Readable({ objectMode: true, read() {} });
+        // @ts-expect-error TS2341: Property redisClient is private
+        const scan = jest.spyOn(proxyCache.redisClient, 'scanStream').mockImplementation(silentScan);
+        const stopping = new AbortController();
+        const run = proxyCache[method](jest.fn(), batchSize, { signal: stopping.signal });
+        await sleep(10);
+        stopping.abort();
+        await run;
+        expect(scan).toHaveBeenCalledTimes(1);
+
+        await proxyCache[method](jest.fn(), batchSize, { signal: stopping.signal });
+        expect(scan).toHaveBeenCalledTimes(1);
+        scan.mockRestore();
+      });
+
+      test('should finish the batch in progress and start no other once aborted', async () => {
+        const stopping = new AbortController();
+        let done = 0;
+        const callback = jest.fn(async () => {
+          stopping.abort();
+          await sleep(20);
+          done++;
+        });
+        await proxyCache[method](callback, batchSize, { signal: stopping.signal });
+
+        const started = callback.mock.calls.length;
+        expect(started).toBeGreaterThan(0);
+        expect(started).toBeLessThan(12);
+        expect(done).toBe(started);
+        expect((await redisClient.keys('*:expiresAt')).length).toBe(12 - started);
+      });
+
+      test('should reject when the scan fails', async () => {
+        const failure = new Error('scan failed');
+        const failingScan = new Readable({
+          objectMode: true,
+          read() {
+            this.destroy(failure);
+          },
+        });
+        // @ts-expect-error TS2341: Property redisClient is private
+        const scan = jest.spyOn(proxyCache.redisClient, 'scanStream').mockReturnValue(failingScan);
+        await expect(proxyCache[method](jest.fn(), batchSize)).rejects.toThrow(failure);
+        scan.mockRestore();
+      });
+    });
+  });
+
+  describe('expired requests with a success response -->', () => {
+    const alsReq = { sourceId: 'dfsp', type: 'ALIAS', partyId: 'with:colon' };
+
+    beforeEach(() => redisClient.flushall());
+
+    test('should delete its keys without a callback', async () => {
+      await proxyCache.setSendToProxiesList(alsReq, ['proxy1', 'proxy2'], 0.001);
+      expect(await proxyCache.receivedSuccessResponse(alsReq, 'proxy1')).toBe(true);
+      await sleep(10);
+      const callback = jest.fn(async () => {});
+      await proxyCache.processExpiredAlsKeys(callback, 10);
+
+      expect(callback).not.toHaveBeenCalled();
+      expect(await redisClient.keys('*')).toEqual([]);
+    });
+
+    test('should not touch the list of a request that is being set again', async () => {
+      await proxyCache.setSendToProxiesList(alsReq, ['proxy1'], 60);
+      const expiryKey = RedisProxyCache.formatAlsCacheExpiryKey(alsReq);
+      await redisClient.del(expiryKey);
+      const scan = jest
+        // @ts-expect-error TS2341: Property redisClient is private
+        .spyOn(proxyCache.redisClient, 'scanStream')
+        // @ts-expect-error TS2345: a plain Readable is enough here
+        .mockReturnValue(Readable.from([[expiryKey]]));
+      await proxyCache.processExpiredAlsKeys(jest.fn(), 1);
+      scan.mockRestore();
+
+      expect(await redisClient.keys('*')).toEqual([RedisProxyCache.formatAlsCacheKey(alsReq)]);
+    });
+
+    test('should skip a request whose last response came during the run', async () => {
+      const first = { ...alsReq, partyId: 'first' };
+      for (const request of [first, alsReq]) await proxyCache.setSendToProxiesList(request, ['proxy1'], 0.001);
+      await sleep(10);
+      const keys = [first, alsReq].map((request) => RedisProxyCache.formatAlsCacheExpiryKey(request));
+      const scan = jest
+        // @ts-expect-error TS2341: Property redisClient is private
+        .spyOn(proxyCache.redisClient, 'scanStream')
+        // @ts-expect-error TS2345: a plain Readable is enough here
+        .mockReturnValue(Readable.from(keys.map((key) => [key])));
+      const callback = jest.fn(async () => {
+        await proxyCache.receivedErrorResponse(alsReq, 'proxy1');
+      });
+      await proxyCache.processExpiredAlsKeys(callback, 1);
+      scan.mockRestore();
+
+      expect(callback.mock.calls).toEqual([[RedisProxyCache.formatAlsCacheKey(first)]]);
+    });
+  });
+
+  test.each(['sourceId', 'type', 'partyId'])('should refuse a request with an empty %s', async (field) => {
+    const alsReq = { ...fixtures.alsRequestDetailsDto(), [field]: '' };
+    await expect(proxyCache.setSendToProxiesList(alsReq, ['proxy1'], 1)).rejects.toThrow(ValidationError);
+  });
+
+  test('should keep the listeners of the client on disconnect', async () => {
+    const cache = createProxyCache(STORAGE_TYPES.redis, redisProxyConfig);
+    await cache.connect();
+    const onClose = jest.fn();
+    // @ts-expect-error TS2341: Property redisClient is private
+    const { redisClient: client } = cache;
+    client.on('close', onClose);
+    await cache.disconnect();
+    client.emit('close');
+    expect(onClose).toHaveBeenCalled();
   });
 
   test('should have healthCheck method', async () => {
