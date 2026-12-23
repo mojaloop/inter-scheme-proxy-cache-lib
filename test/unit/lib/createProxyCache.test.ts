@@ -83,6 +83,20 @@ describe('createProxyCache Tests -->', () => {
       checkDefaultLazyConnectOptionUseCase(proxyCache);
     });
 
+    test('should pass credentials and commandTimeout on to every node', () => {
+      const credentials = { username: 'user', password: 'test', commandTimeout: 5_000 };
+      const nodeOptions = (config: object) => {
+        const cache = createProxyCache(STORAGE_TYPES.redisCluster, {
+          ...fixtures.redisClusterProxyConfigDto(),
+          ...config,
+        });
+        // @ts-expect-error TS7053: Element implicitly has an any type because expression of type 'redisClient' can't be used to index type IProxyCache
+        return cache['redisClient'].options.redisOptions;
+      };
+      expect(nodeOptions(credentials)).toMatchObject(credentials);
+      expect(nodeOptions({ redisOptions: credentials })).toMatchObject(credentials);
+    });
+
     test('should fail if cluster array is empty', () => {
       const cluster: BasicConnectionConfig[] = [];
       // prettier-ignore

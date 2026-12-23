@@ -60,6 +60,7 @@ const RedisOptionsSchema: JSONSchemaType<RedisOptions> = {
     password: { type: 'string', nullable: true },
     lazyConnect: { type: 'boolean', nullable: true },
     db: { type: 'number', nullable: true },
+    commandTimeout: { type: 'integer', minimum: 1, nullable: true },
   },
   additionalProperties: true,
 };
@@ -109,9 +110,9 @@ export const validateRedisClusterProxyCacheConfig = (cacheConfig: unknown): Redi
 const AlsRequestSchema: JSONSchemaType<AlsRequestDetails> = {
   type: 'object',
   properties: {
-    sourceId: { type: 'string' },
-    type: { type: 'string' },
-    partyId: { type: 'string' },
+    sourceId: { type: 'string', minLength: 1 },
+    type: { type: 'string', minLength: 1 },
+    partyId: { type: 'string', minLength: 1 },
   },
   required: ['sourceId', 'type', 'partyId'],
   additionalProperties: false,

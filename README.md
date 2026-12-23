@@ -67,6 +67,19 @@ The library supports the following storage types:
 - `STORAGE_TYPES.redisCluster` - Redis cluster configuration
 - `STORAGE_TYPES.mysql` - MySQL storage (not implemented yet)
 
+#### Redis options
+
+| Option           | Default | Description |
+|------------------|---------|-------------|
+| `username`       |         | Redis user, on a cluster the same for every node |
+| `password`       |         | Redis password, on a cluster the same for every node |
+| `db`             | `0`     | Database number, single instance only |
+| `lazyConnect`    | `true`  | Connect on `connect()` only |
+| `commandTimeout` |         | Time in ms after which a command without an answer fails |
+
+Without `commandTimeout` a Redis node that does not answer is waited for as long as it takes. A run over the
+expired keys then waits too, also after its `signal` was aborted, when it is in the middle of a batch.
+
 #### Environment Variables
 | Env Variable Name           | Default Value | Description                        |
 |-----------------------------|---------------|------------------------------------|
