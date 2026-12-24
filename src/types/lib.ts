@@ -26,8 +26,29 @@ export interface IProxyCache {
 
   isPendingCallback: (alsRequest: AlsRequestDetails, proxyId: string) => Promise<boolean>;
 
-  processExpiredAlsKeys: (callbackFn: ProcessExpiryKeyCallback, batchSize: number) => Promise<unknown>;
-  processExpiredProxyGetPartiesKeys: (callbackFn: ProcessExpiryKeyCallback, batchSize: number) => Promise<unknown>;
+  /**
+   *  Calls back once for every expired ALS request without a success response, and deletes its keys.
+   *
+   *  Settles once every callback has finished. A callback that fails is logged only. When Redis fails, the run
+   *  rejects with the error, or with an `AggregateError` of several.
+   *
+   *  An aborted `signal` stops the run after the batch in progress, the keys left are processed by the next run.
+   *  A Redis node that does not answer is waited for, unless `commandTimeout` is set.
+   */
+  processExpiredAlsKeys: (
+    callbackFn: ProcessExpiryKeyCallback,
+    batchSize: number,
+    options?: ProcessKeysOptions,
+  ) => Promise<unknown>;
+  /**
+   *  Calls back once for every expired proxy getParties request, and deletes its key.
+   *  Settles, rejects and stops like `processExpiredAlsKeys`.
+   */
+  processExpiredProxyGetPartiesKeys: (
+    callbackFn: ProcessExpiryKeyCallback,
+    batchSize: number,
+    options?: ProcessKeysOptions,
+  ) => Promise<unknown>;
 
   connect: () => Promise<RedisConnectionStatus>;
   disconnect: () => Promise<boolean>;
@@ -37,6 +58,7 @@ export interface IProxyCache {
 
 export type ProcessNodeStreamSingleKeyCallback = (key: string) => Promise<unknown>;
 export type ProcessExpiryKeyCallback = (key: string) => Promise<void>;
+export type ProcessKeysOptions = { signal?: AbortSignal };
 
 export type PartyIdType = string; // todo: use enum for this type
 
@@ -67,6 +89,8 @@ export type RedisOptions = {
   /** @defaultValue `true` */
   lazyConnect?: boolean;
   db?: number; // Defaults to 0
+  /** Time in ms after which a command without an answer fails. There is no limit by default */
+  commandTimeout?: number;
   // define all needed options here
 };
 

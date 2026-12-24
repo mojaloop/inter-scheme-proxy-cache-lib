@@ -170,6 +170,42 @@ export const processExpiredAlsKeysUseCase = async (proxyCache: IProxyCache) => {
   return true;
 };
 
+export const processExpiredAlsKeysInBatchesUseCase = async (proxyCache: IProxyCache) => {
+  const sourceId = `batches-${Date.now()}`;
+  const amount = 40;
+  await Promise.all(
+    Array.from({ length: amount }, (_, i) =>
+      proxyCache.setSendToProxiesList({ sourceId, type: 'MSISDN', partyId: `${i}` }, ['proxy1'], 1),
+    ),
+  );
+  await sleep(1_000);
+
+  const started = new Set<string>();
+  const done = new Set<string>();
+  const callback = async (key: string) => {
+    if (!key.includes(sourceId)) return;
+    started.add(key);
+    await sleep(50);
+    done.add(key);
+  };
+
+  const stopping = new AbortController();
+  await proxyCache.processExpiredAlsKeys(
+    async (key) => {
+      stopping.abort();
+      await callback(key);
+    },
+    5,
+    { signal: stopping.signal },
+  );
+  expect(started.size).toBeLessThan(amount);
+  expect(done).toEqual(started);
+
+  await proxyCache.processExpiredAlsKeys(callback, 5);
+  expect(done.size).toBe(amount);
+  return true;
+};
+
 export const processSuccessAlsResponseUseCase = async (proxyCache: IProxyCache) => {
   const alsReq = fixtures.alsRequestDetailsDto();
   const proxyIds = ['proxyAA', `proxyBB`];
