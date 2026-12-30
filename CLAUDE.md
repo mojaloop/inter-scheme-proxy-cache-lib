@@ -19,9 +19,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ### Docker Integration Tests
 - `npm run dc:build` - Build Docker Compose services (Redis cluster)
-- `npm run dc:up` - Start Redis cluster for integration testing
+- `npm run dc:up` - Start Redis cluster for integration testing and wait until it is ready
 - `npm run dc:down` - Stop and remove Docker services
-- `npm run wait-4-docker` - Wait for Docker containers to be ready
 
 ### Documentation
 - `npm run docs` - Generate TypeDoc documentation
